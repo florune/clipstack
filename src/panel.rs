@@ -45,6 +45,8 @@ struct Panel {
     host: HWND,
     font: HFONT,
     dpi: u32,
+    /// 已投递粘贴请求、正在等待宿主切回焦点并隐藏面板，期间忽略重复触发。
+    activating: bool,
     /// 列表里正在显示的行。
     rows: Vec<Row>,
 }
@@ -132,7 +134,16 @@ pub fn create(host: HWND, icon: HICON) -> windows::core::Result<()> {
         EDIT_PROC.set(orig);
 
         PANEL.with(|p| {
-            *p.borrow_mut() = Some(Panel { hwnd, edit, list, host, font: HFONT::default(), dpi: 0, rows: Vec::new() })
+            *p.borrow_mut() = Some(Panel {
+                hwnd,
+                edit,
+                list,
+                host,
+                font: HFONT::default(),
+                dpi: 0,
+                activating: false,
+                rows: Vec::new(),
+            })
         });
         update_dpi(GetDpiForWindow(hwnd));
         Ok(())
@@ -202,7 +213,10 @@ pub fn is_visible() -> bool {
 }
 
 pub fn hide() {
-    if let Some(hwnd) = with_panel(|p| p.hwnd) {
+    if let Some(hwnd) = with_panel(|p| {
+        p.activating = false;
+        p.hwnd
+    }) {
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
@@ -211,7 +225,10 @@ pub fn hide() {
 
 /// 在鼠标附近显示面板，搜索框清空，列表显示 `rows`（最近的记录）。
 pub fn show(rows: Vec<Row>) {
-    let Some((hwnd, edit)) = with_panel(|p| (p.hwnd, p.edit)) else {
+    let Some((hwnd, edit)) = with_panel(|p| {
+        p.activating = false;
+        (p.hwnd, p.edit)
+    }) else {
         return;
     };
     unsafe {
@@ -234,26 +251,32 @@ pub fn show(rows: Vec<Row>) {
     set_rows(rows);
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
-        force_foreground(hwnd);
+        let _ = force_foreground(hwnd);
         let _ = SetFocus(Some(edit));
     }
 }
 
-/// 后台程序抢前台焦点：先正常尝试，不行就临时挂接到前台线程的输入队列。
-unsafe fn force_foreground(hwnd: HWND) {
+/// 切换前台焦点：先正常尝试，被系统前台锁拦截时临时挂接到当前前台线程的输入队列。
+pub fn force_foreground(hwnd: HWND) -> bool {
     unsafe {
+        if GetForegroundWindow() == hwnd {
+            return true;
+        }
         if SetForegroundWindow(hwnd).as_bool() && GetForegroundWindow() == hwnd {
-            return;
+            return true;
         }
         let fg = GetForegroundWindow();
         let fg_thread = GetWindowThreadProcessId(fg, None);
         let me = GetCurrentThreadId();
-        if fg_thread != 0 && fg_thread != me {
-            let _ = AttachThreadInput(me, fg_thread, true);
+        if fg_thread != 0 && fg_thread != me && AttachThreadInput(me, fg_thread, true).as_bool() {
             let _ = BringWindowToTop(hwnd);
             let _ = SetForegroundWindow(hwnd);
             let _ = AttachThreadInput(me, fg_thread, false);
+        } else {
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
         }
+        GetForegroundWindow() == hwnd
     }
 }
 
@@ -321,19 +344,26 @@ fn selected_index(list: HWND, index: Option<usize>) -> Option<usize> {
 }
 
 /// 粘贴选中项（或第 index 项）。
+/// 这里不立即隐藏面板：保留本进程的前台身份和鼠标遮挡，等宿主收完松键消息并把焦点交还目标窗口后再隐藏。
 fn activate(index: Option<usize>, plain: bool) {
-    let Some((hwnd, list, host)) = with_panel(|p| (p.hwnd, p.list, p.host)) else {
+    let Some(list) = with_panel(|p| (!p.activating).then_some(p.list)).flatten() else {
         return;
     };
     let Some(sel) = selected_index(list, index) else {
         return;
     };
-    let Some(Some(key)) = with_panel(|p| p.rows.get(sel).map(|r| r.key)) else {
+    let Some((host, key)) = with_panel(|p| {
+        let key = p.rows.get(sel)?.key;
+        p.activating = true;
+        Some((p.host, key))
+    })
+    .flatten() else {
         return;
     };
     unsafe {
-        let _ = ShowWindow(hwnd, SW_HIDE);
-        let _ = PostMessageW(Some(host), WM_PANEL_PASTE, WPARAM(key as usize), LPARAM(plain as isize));
+        if PostMessageW(Some(host), WM_PANEL_PASTE, WPARAM(key as usize), LPARAM(plain as isize)).is_err() {
+            hide();
+        }
     }
 }
 
@@ -449,14 +479,63 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         }
         WM_ACTIVATE => {
             if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE {
-                let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+                hide();
             }
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
         WM_CLOSE => {
-            let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+            hide();
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn activate_keeps_panel_until_host_hides_and_deduplicates() {
+        unsafe {
+            let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+            let host = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("host"),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(hinst),
+                None,
+            )
+            .unwrap();
+            create(host, HICON::default()).unwrap();
+            set_rows(vec![Row { key: 42, label: "item".into() }]);
+            let panel_hwnd = with_panel(|p| p.hwnd).unwrap();
+            let _ = SetWindowPos(panel_hwnd, None, -32000, -32000, 100, 100, SWP_NOZORDER | SWP_NOACTIVATE);
+            let _ = ShowWindow(panel_hwnd, SW_SHOWNOACTIVATE);
+            assert!(is_visible());
+
+            activate(None, false);
+            activate(None, false);
+
+            assert!(is_visible(), "panel must stay visible until focus handoff completes");
+            let mut msg = MSG::default();
+            assert!(PeekMessageW(&mut msg, Some(host), WM_PANEL_PASTE, WM_PANEL_PASTE, PM_REMOVE).as_bool());
+            assert_eq!(msg.wParam.0 as i64, 42);
+            assert!(!PeekMessageW(&mut msg, Some(host), WM_PANEL_PASTE, WM_PANEL_PASTE, PM_REMOVE).as_bool());
+
+            hide();
+            assert!(!is_visible());
+
+            let _ = DestroyWindow(panel_hwnd);
+            let _ = DestroyWindow(host);
+            PANEL.with(|p| *p.borrow_mut() = None);
+        }
     }
 }

@@ -23,6 +23,22 @@ const MODIFIERS: [VIRTUAL_KEY; 11] = [
     VK_RWIN,
 ];
 
+/// 面板触发粘贴的按键或鼠标键：回车、鼠标左右键（兼容左右键互换）、Ctrl+1~9 的数字键。
+const TRIGGERS: [VIRTUAL_KEY; 12] = [
+    VK_RETURN,
+    VK_LBUTTON,
+    VK_RBUTTON,
+    VIRTUAL_KEY(b'1' as u16),
+    VIRTUAL_KEY(b'2' as u16),
+    VIRTUAL_KEY(b'3' as u16),
+    VIRTUAL_KEY(b'4' as u16),
+    VIRTUAL_KEY(b'5' as u16),
+    VIRTUAL_KEY(b'6' as u16),
+    VIRTUAL_KEY(b'7' as u16),
+    VIRTUAL_KEY(b'8' as u16),
+    VIRTUAL_KEY(b'9' as u16),
+];
+
 /// 一个没有分配功能的虚拟键，用来防止单独松开 Alt / Win 时弹出菜单或开始菜单。
 const VK_UNASSIGNED: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
 
@@ -91,6 +107,15 @@ fn send(inputs: &[INPUT]) {
     }
 }
 
+/// 等面板触发键（回车 / 鼠标双击按键 / 数字键）自然抬起，避免松键事件落进目标窗口或打断粘贴。
+/// 鼠标键不能用键盘事件强制抬起，超时后直接放行。
+pub fn wait_trigger_released(timeout: Duration) {
+    let start = Instant::now();
+    while TRIGGERS.iter().any(|&vk| is_down(vk)) && start.elapsed() < timeout {
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// 等用户松开 Ctrl / Shift / Alt / Win，避免和我们模拟的按键叠加
 /// （例如按着 Shift 时发 Ctrl+V，会变成 Ctrl+Shift+V）。超时后强制松开。
 pub fn wait_modifiers_released(timeout: Duration) {
@@ -126,15 +151,20 @@ pub fn send_combo(c: &Combo) {
         .filter_map(|(on, vk)| on.then_some(vk))
         .collect();
     let main = VIRTUAL_KEY(c.vk);
-    let mut inputs: Vec<INPUT> = mods.iter().map(|&vk| key(vk, false)).collect();
-    inputs.push(key(main, false));
-    inputs.push(key(main, true));
+    let mut down: Vec<INPUT> = mods.iter().map(|&vk| key(vk, false)).collect();
+    down.push(key(main, false));
+    send(&down);
+
+    // 留出短暂按住时间，兼容跨线程读取 GetAsyncKeyState 的程序（如 JetBrains / Electron）
+    thread::sleep(Duration::from_millis(10));
+
+    let mut up = vec![key(main, true)];
     if c.alt || c.win {
-        inputs.push(key(VK_UNASSIGNED, false));
-        inputs.push(key(VK_UNASSIGNED, true));
+        up.push(key(VK_UNASSIGNED, false));
+        up.push(key(VK_UNASSIGNED, true));
     }
-    inputs.extend(mods.iter().rev().map(|&vk| key(vk, true)));
-    send(&inputs);
+    up.extend(mods.iter().rev().map(|&vk| key(vk, true)));
+    send(&up);
 }
 
 /// 直接输入文字（不经过剪贴板）。换行按 Enter，制表符按 Tab。

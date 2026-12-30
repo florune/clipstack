@@ -20,15 +20,21 @@ fn base(hwnd: HWND) -> NOTIFYICONDATAW {
     NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: TRAY_ID, ..Default::default() }
 }
 
-pub fn add(hwnd: HWND, icon: HICON, tip: &str) {
+pub fn add(hwnd: HWND, icon: HICON, tip: &str) -> bool {
     let mut d = base(hwnd);
     d.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     d.uCallbackMessage = WM_TRAY;
     d.hIcon = icon;
     fill_utf16(&mut d.szTip, tip);
-    unsafe {
-        let _ = Shell_NotifyIconW(NIM_ADD, &d);
-    }
+    unsafe { Shell_NotifyIconW(NIM_ADD, &d).as_bool() || Shell_NotifyIconW(NIM_MODIFY, &d).as_bool() }
+}
+
+/// 确保托盘图标在线：已存在则更新提示，丢失（如开机时 Explorer 尚未就绪或重启）则重新添加。
+pub fn ensure(hwnd: HWND, icon: HICON, tip: &str) -> bool {
+    let mut d = base(hwnd);
+    d.uFlags = NIF_TIP;
+    fill_utf16(&mut d.szTip, tip);
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &d).as_bool() || add(hwnd, icon, tip) }
 }
 
 pub fn set_tip(hwnd: HWND, tip: &str) {

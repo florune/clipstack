@@ -14,6 +14,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, w};
@@ -32,11 +33,14 @@ pub const HOST_CLASS: PCWSTR = w!("clipstack_host");
 pub const WM_SHOW_PANEL: u32 = WM_APP + 20;
 
 const TIMER_RESTORE: usize = 1;
+const TIMER_TRAY: usize = 2;
 const HK_PASTE_PREVIOUS: i32 = 1;
 const HK_SHOW_PANEL: i32 = 2;
 const HK_TOGGLE_PAUSE: i32 = 3;
 const HK_MACRO_BASE: i32 = 100;
+const TRIGGER_TIMEOUT: Duration = Duration::from_millis(400);
 const MODIFIER_TIMEOUT: Duration = Duration::from_millis(1500);
+const TRAY_CLASSES: [&str; 3] = ["Shell_TrayWnd", "NotifyIconOverflowWindow", "TopLevelWindowForOverflowXamlIsland"];
 
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
@@ -113,19 +117,84 @@ fn confirm(text: &str) -> bool {
     res == IDYES
 }
 
-/// 切回目标窗口，等它真正拿到前台再发按键。
-fn focus_window(hwnd: HWND) {
-    if hwnd.is_invalid() {
-        return;
+fn window_pid(hwnd: HWND) -> u32 {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    pid
+}
+
+fn class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 64];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    String::from_utf16_lossy(&buf[..len.max(0) as usize])
+}
+
+/// 判断窗口是否适合作为粘贴目标：排除无效句柄、本进程窗口（面板 / 宿主）及系统托盘任务栏。
+fn is_paste_target(hwnd: HWND, own_pid: u32) -> bool {
+    if hwnd.is_invalid() || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return false;
     }
-    unsafe {
-        let _ = SetForegroundWindow(hwnd);
+    let pid = window_pid(hwnd);
+    if pid == 0 || pid == own_pid {
+        return false;
+    }
+    let cls = class_name(hwnd);
+    !TRAY_CLASSES.iter().any(|&s| cls.eq_ignore_ascii_case(s))
+}
+
+/// 当前前台是否已落到目标窗口（或其同一进程激活的弹窗）。
+fn same_target(fg: HWND, target: HWND) -> bool {
+    if fg.is_invalid() || target.is_invalid() {
+        return false;
+    }
+    if fg == target {
+        return true;
+    }
+    let (fg_pid, target_pid) = (window_pid(fg), window_pid(target));
+    fg_pid != 0 && fg_pid == target_pid
+}
+
+/// 等目标线程处理完激活消息并恢复内部控件焦点，再留一点时间给 Electron / Swing 等异步渲染层。
+fn wait_focus_ready(hwnd: HWND) {
+    let tid = unsafe { GetWindowThreadProcessId(hwnd, None) };
+    if tid != 0 {
         let start = Instant::now();
-        while GetForegroundWindow() != hwnd && start.elapsed() < Duration::from_millis(300) {
-            thread::sleep(Duration::from_millis(10));
+        while start.elapsed() < Duration::from_millis(120) {
+            let mut gti = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+            if unsafe { GetGUIThreadInfo(tid, &mut gti) }.is_ok() && !gti.hwndFocus.is_invalid() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
         }
     }
-    thread::sleep(Duration::from_millis(30));
+    thread::sleep(Duration::from_millis(50));
+}
+
+/// 切回目标窗口，等它真正拿到前台再发按键。
+/// 调用时面板尚未隐藏，当前进程仍持有前台切换权限；目标激活后面板会随失焦隐藏。
+fn focus_window(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        panel::hide();
+        return false;
+    }
+    unsafe {
+        let _ = ReleaseCapture();
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = panel::force_foreground(hwnd);
+    }
+    panel::hide();
+    let start = Instant::now();
+    while !same_target(unsafe { GetForegroundWindow() }, hwnd) && start.elapsed() < Duration::from_millis(300) {
+        thread::sleep(Duration::from_millis(10));
+        let _ = panel::force_foreground(hwnd);
+    }
+    if !same_target(unsafe { GetForegroundWindow() }, hwnd) {
+        return false;
+    }
+    wait_focus_ready(hwnd);
+    true
 }
 
 pub fn run(init: Init) {
@@ -164,14 +233,18 @@ pub fn run(init: Init) {
                 return;
             }
         };
-        TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
+        let tb_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
+        TASKBAR_CREATED.store(tb_msg, Ordering::Relaxed);
+        if tb_msg != 0 {
+            // 高权限运行时允许接收普通权限 Explorer 广播的 TaskbarCreated
+            let _ = ChangeWindowMessageFilterEx(hwnd, tb_msg, MSGFLT_ALLOW, None);
+        }
         if let Err(e) = panel::create(hwnd, icon) {
             log::write(format!("panel create failed: {e}"));
         }
         if let Err(e) = AddClipboardFormatListener(hwnd) {
             message_box(&format!("无法监听剪贴板：{e}"));
         }
-        tray::add(hwnd, icon, "clipstack");
 
         let macros = init.cfg.compile_macros().unwrap_or_default();
         let max_items = init.cfg.general.max_items;
@@ -193,6 +266,7 @@ pub fn run(init: Init) {
             prev_foreground: HWND::default(),
             hotkeys: HashMap::new(),
         };
+        app.ensure_tray();
         let mut errors = init.startup_errors;
         errors.extend(app.register_hotkeys());
         // 把启动时剪贴板里已有的内容记为“当前”
@@ -236,6 +310,9 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_TIMER if wp.0 == TIMER_RESTORE => {
             with_app(|a| a.restore_current());
         }
+        WM_TIMER if wp.0 == TIMER_TRAY => {
+            with_app(|a| a.ensure_tray());
+        }
         tray::WM_TRAY => match (lp.0 & 0xFFFF) as u32 {
             WM_LBUTTONUP => {
                 with_app(|a| a.show_panel());
@@ -266,7 +343,11 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         m if m != 0 && m == TASKBAR_CREATED.load(Ordering::Relaxed) => {
             // 资源管理器重启后托盘图标会丢，需要重新添加
-            with_app(|a| tray::add(a.hwnd, a.icon, &a.tip()));
+            with_app(|a| {
+                if !tray::add(a.hwnd, a.icon, &a.tip()) {
+                    a.schedule_tray_retry();
+                }
+            });
         }
         _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
@@ -300,6 +381,18 @@ fn tray_menu(hwnd: HWND) {
 impl App {
     fn tip(&self) -> String {
         if self.paused { "clipstack（已暂停记录）".into() } else { "clipstack".into() }
+    }
+
+    fn schedule_tray_retry(&self) {
+        unsafe { SetTimer(Some(self.hwnd), TIMER_TRAY, 2000, None) };
+    }
+
+    fn ensure_tray(&self) {
+        if tray::ensure(self.hwnd, self.icon, &self.tip()) {
+            let _ = unsafe { KillTimer(Some(self.hwnd), TIMER_TRAY) };
+        } else {
+            self.schedule_tray_retry();
+        }
     }
 
     fn menu_state(&self) -> MenuState {
@@ -501,8 +594,24 @@ impl App {
         self.history.iter().take(panel::MAX_ROWS).map(|e| row(e.key, e.preview.clone())).collect()
     }
 
+    fn capture_foreground(&mut self) {
+        let mut fg = unsafe { GetForegroundWindow() };
+        if fg.is_invalid() {
+            // 窗口激活切换瞬间 GetForegroundWindow 可能短暂返回空句柄
+            thread::sleep(Duration::from_millis(10));
+            fg = unsafe { GetForegroundWindow() };
+        }
+        let own_pid = unsafe { GetCurrentProcessId() };
+        if is_paste_target(fg, own_pid) {
+            self.prev_foreground = fg;
+        } else if !is_paste_target(self.prev_foreground, own_pid) {
+            self.prev_foreground = HWND::default();
+        }
+    }
+
     fn show_panel(&mut self) {
-        self.prev_foreground = unsafe { GetForegroundWindow() };
+        self.ensure_tray();
+        self.capture_foreground();
         self.last_query.clear();
         panel::show(self.recent_rows());
     }
@@ -526,10 +635,12 @@ impl App {
     fn paste_key(&mut self, key: i64, plain: bool) {
         self.cancel_restore();
         let Some(data) = self.store.load(key) else {
+            panel::hide();
             beep();
             return;
         };
         if !self.write_clip(&data, plain) {
+            panel::hide();
             beep();
             return;
         }
@@ -540,7 +651,13 @@ impl App {
             self.history.push_front(Entry { key, kind: data.kind(), preview: data.preview(), last_used: now });
         }
         self.current_recorded = true;
-        focus_window(self.prev_foreground);
+        // 趁面板还挡在前台，先把回车或鼠标双击的松键事件收完，再交还焦点
+        input::wait_trigger_released(TRIGGER_TIMEOUT);
+        if !focus_window(self.prev_foreground) {
+            log::write("paste_key: failed to focus target window");
+            beep();
+            return;
+        }
         input::wait_modifiers_released(MODIFIER_TIMEOUT);
         self.send_paste();
     }
@@ -592,6 +709,63 @@ impl App {
         }
         if used_clipboard && restore {
             self.schedule_restore();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_paste_targets_and_matches_same_process() {
+        unsafe {
+            let own_pid = GetCurrentProcessId();
+            assert!(!is_paste_target(HWND::default(), own_pid));
+
+            let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+            let w1 = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("w1"),
+                WS_POPUP,
+                0,
+                0,
+                10,
+                10,
+                None,
+                None,
+                Some(hinst),
+                None,
+            )
+            .unwrap();
+            let w2 = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("w2"),
+                WS_POPUP,
+                0,
+                0,
+                10,
+                10,
+                None,
+                None,
+                Some(hinst),
+                None,
+            )
+            .unwrap();
+            assert!(!is_paste_target(w1, own_pid), "own window must not become paste target");
+            assert!(same_target(w1, w2), "windows of same process count as same target");
+            assert!(!same_target(HWND::default(), w1));
+
+            if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null())
+                && !tray.is_invalid()
+            {
+                assert!(!is_paste_target(tray, own_pid), "taskbar must not become paste target");
+            }
+
+            let _ = DestroyWindow(w1);
+            let _ = DestroyWindow(w2);
         }
     }
 }
